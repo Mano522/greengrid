@@ -31,9 +31,14 @@ export interface DemoUser {
 
 export type AuthUser = (User | DemoUser) & { isDemo?: boolean };
 
-interface StoredAccount {
+// ---------------------------------------------------------------------------
+// LocalStoredAccount — used ONLY when Firebase is NOT configured (offline/dev
+// fallback). Passwords are intentionally stored only in that scenario.
+// When Firebase IS configured, all auth is handled by Firebase exclusively.
+// ---------------------------------------------------------------------------
+interface LocalStoredAccount {
   email: string;
-  password: string;
+  password: string; // plain-text, only used in no-Firebase fallback
   user: {
     uid: string;
     email: string;
@@ -65,8 +70,9 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const REGISTERED_ACCOUNTS_KEY = "igg_registered_accounts";
-const CURRENT_USER_KEY = "igg_current_user";
+// Local-fallback storage keys (only used when Firebase is NOT configured)
+const LOCAL_ACCOUNTS_KEY = "igg_registered_accounts";
+const LOCAL_SESSION_KEY = "igg_current_user";
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -74,65 +80,68 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const { setRole } = useRole();
 
-  // Clear demo data on load and initialize current user
   useEffect(() => {
-    // Purge any legacy demo user session
+    // Remove any stale demo session
     localStorage.removeItem("igg_demo_user");
 
-    // Check if there is an active verified session
-    const savedUserJson = localStorage.getItem(CURRENT_USER_KEY);
-    if (savedUserJson) {
-      try {
-        const savedAccount: StoredAccount = JSON.parse(savedUserJson);
-        if (savedAccount && savedAccount.user) {
-          setUser(savedAccount.user as AuthUser);
-          setUserProfile(savedAccount.profile);
-          if (savedAccount.profile?.role) {
-            setRole(savedAccount.profile.role);
-          }
-        }
-      } catch {
-        localStorage.removeItem(CURRENT_USER_KEY);
-      }
-    }
-
-    if (!auth) {
-      setLoading(false);
-      return;
-    }
-
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser) {
-        setUser(firebaseUser);
-        const profile = await fetchUserProfileFromFirestore(firebaseUser.uid);
-        if (profile) {
-          setUserProfile(profile);
-          if (profile.role) {
-            setRole(profile.role);
+    if (auth && isFirebaseConfigured) {
+      // -----------------------------------------------------------------------
+      // FIREBASE PATH: Firebase is the single source of truth.
+      // onAuthStateChanged fires on every page load / tab, so we never need to
+      // read localStorage for user identity — Firebase handles persistence.
+      // -----------------------------------------------------------------------
+      const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+        if (firebaseUser) {
+          setUser(firebaseUser);
+          const profile = await fetchUserProfileFromFirestore(firebaseUser.uid);
+          if (profile) {
+            setUserProfile(profile);
+            if (profile.role) setRole(profile.role);
+          } else {
+            // First-time login via Google / no Firestore doc yet
+            const newProfile = await syncUserProfileToFirestore(firebaseUser, { role: "citizen" });
+            if (newProfile) setUserProfile(newProfile);
           }
         } else {
-          const newProfile = await syncUserProfileToFirestore(firebaseUser, { role: "citizen" });
-          if (newProfile) setUserProfile(newProfile);
-        }
-      } else {
-        // Only clear if no local registered user session
-        if (!localStorage.getItem(CURRENT_USER_KEY)) {
           setUser(null);
           setUserProfile(null);
         }
-      }
-      setLoading(false);
-    });
+        setLoading(false);
+      });
+      return () => unsubscribe();
+    }
 
-    return () => unsubscribe();
+    // -----------------------------------------------------------------------
+    // LOCAL FALLBACK PATH: Firebase is NOT configured.
+    // Restore session from localStorage so the user stays logged in after
+    // a page refresh.
+    // -----------------------------------------------------------------------
+    const savedUserJson = localStorage.getItem(LOCAL_SESSION_KEY);
+    if (savedUserJson) {
+      try {
+        const savedAccount: LocalStoredAccount = JSON.parse(savedUserJson);
+        if (savedAccount?.user) {
+          setUser(savedAccount.user as AuthUser);
+          setUserProfile(savedAccount.profile);
+          if (savedAccount.profile?.role) setRole(savedAccount.profile.role);
+        }
+      } catch {
+        localStorage.removeItem(LOCAL_SESSION_KEY);
+      }
+    }
+    setLoading(false);
   }, [setRole]);
 
-  // Mandatory Login with Email & Password
+  // ---------------------------------------------------------------------------
+  // LOGIN
+  // ---------------------------------------------------------------------------
   const loginWithEmail = async (email: string, password: string) => {
     const cleanEmail = email.trim().toLowerCase();
 
-    // 1. If Firebase Auth is configured, attempt Firebase login
     if (auth && isFirebaseConfigured) {
+      // Firebase is configured — use it exclusively. Any error from Firebase
+      // is surfaced directly to the user; we do NOT fall back to localStorage
+      // so that cross-device login always works.
       try {
         const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
         const fbUser = userCredential.user;
@@ -144,33 +153,56 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(fbUser);
         return fbUser;
       } catch (fbError: any) {
-        console.warn("Firebase Auth sign-in failed, checking registered accounts:", fbError.code);
-        // Fall through to registered accounts if Firebase had an error
+        // Map Firebase error codes to friendly messages and re-throw so the
+        // login form can display the actual reason.
+        const code = fbError?.code ?? "";
+        if (
+          code === "auth/user-not-found" ||
+          code === "auth/wrong-password" ||
+          code === "auth/invalid-credential" ||
+          code === "auth/invalid-email"
+        ) {
+          throw new Error("Invalid email or password. Please check your credentials and try again.");
+        }
+        if (code === "auth/too-many-requests") {
+          throw new Error("Too many failed attempts. Please wait a moment and try again.");
+        }
+        if (code === "auth/network-request-failed") {
+          throw new Error("Network error. Please check your internet connection and try again.");
+        }
+        // Re-throw the original for any other Firebase error
+        throw fbError;
       }
     }
 
-    // 2. Check registered accounts store
-    const registeredJson = localStorage.getItem(REGISTERED_ACCOUNTS_KEY);
-    const registeredAccounts: StoredAccount[] = registeredJson ? JSON.parse(registeredJson) : [];
+    // -------------------------------------------------------------------------
+    // Local fallback (Firebase NOT configured)
+    // -------------------------------------------------------------------------
+    const registeredJson = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    const registeredAccounts: LocalStoredAccount[] = registeredJson
+      ? JSON.parse(registeredJson)
+      : [];
     const account = registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
 
-    if (account) {
-      if (account.password !== password) {
-        throw new Error("Invalid password. Please check your credentials.");
-      }
-      setUser(account.user as AuthUser);
-      setUserProfile(account.profile);
-      if (account.profile?.role) {
-        setRole(account.profile.role);
-      }
-      localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(account));
-      return account.user;
+    if (!account) {
+      throw new Error(
+        "No account found with this email. Please check your email or create an account."
+      );
+    }
+    if (account.password !== password) {
+      throw new Error("Invalid password. Please check your credentials.");
     }
 
-    throw new Error("No account found with this email. Please check your email or create an account.");
+    setUser(account.user as AuthUser);
+    setUserProfile(account.profile);
+    if (account.profile?.role) setRole(account.profile.role);
+    localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(account));
+    return account.user;
   };
 
-  // Register new account with Email & Password
+  // ---------------------------------------------------------------------------
+  // REGISTER
+  // ---------------------------------------------------------------------------
   const registerWithEmail = async (
     email: string,
     password: string,
@@ -181,73 +213,79 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = displayName.trim() || cleanEmail.split("@")[0];
 
-    let createdUid = `user_${Date.now()}`;
-
-    // 1. If Firebase is configured, create in Firebase
     if (auth && isFirebaseConfigured) {
-      try {
-        const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-        const fbUser = userCredential.user;
-        createdUid = fbUser.uid;
-        await updateProfile(fbUser, { displayName: cleanName });
-        const profile = await syncUserProfileToFirestore(
-          { ...fbUser, displayName: cleanName },
-          { role, organization }
-        );
-        if (profile) {
-          setUserProfile(profile);
-          setRole(role);
-        }
-        setUser(fbUser);
-      } catch (fbError: any) {
-        console.warn("Firebase createUser error, storing registered user locally:", fbError.code);
-        if (fbError.code === "auth/email-already-in-use") {
-          throw fbError;
-        }
+      // Firebase is configured — register exclusively in Firebase.
+      // We do NOT also store the account in localStorage, because that would
+      // make login work only on the registering device.
+      const userCredential = await createUserWithEmailAndPassword(
+        auth,
+        cleanEmail,
+        password
+      );
+      const fbUser = userCredential.user;
+      await updateProfile(fbUser, { displayName: cleanName });
+      const profile = await syncUserProfileToFirestore(
+        { ...fbUser, displayName: cleanName },
+        { role, organization }
+      );
+      if (profile) {
+        setUserProfile(profile);
+        setRole(role);
       }
+      setUser(fbUser);
+      return fbUser;
     }
 
-    // 2. Store in registered accounts store
-    const registeredJson = localStorage.getItem(REGISTERED_ACCOUNTS_KEY);
-    const registeredAccounts: StoredAccount[] = registeredJson ? JSON.parse(registeredJson) : [];
+    // -------------------------------------------------------------------------
+    // Local fallback (Firebase NOT configured)
+    // -------------------------------------------------------------------------
+    const registeredJson = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    const registeredAccounts: LocalStoredAccount[] = registeredJson
+      ? JSON.parse(registeredJson)
+      : [];
 
-    const existingIndex = registeredAccounts.findIndex((a) => a.email.toLowerCase() === cleanEmail);
-    if (existingIndex >= 0) {
+    const existing = registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
+    if (existing) {
       throw new Error("An account with this email already exists. Please sign in.");
     }
 
-    const newAccount: StoredAccount = {
+    const uid = `user_${Date.now()}`;
+    const org =
+      organization ||
+      (role === "discom"
+        ? "DISCOM Utility"
+        : role === "policymaker"
+        ? "Energy Authority"
+        : "Residential Consumer");
+
+    const newAccount: LocalStoredAccount = {
       email: cleanEmail,
-      password: password,
-      user: {
-        uid: createdUid,
-        email: cleanEmail,
-        displayName: cleanName,
-        photoURL: null,
-      },
+      password,
+      user: { uid, email: cleanEmail, displayName: cleanName, photoURL: null },
       profile: {
-        uid: createdUid,
+        uid,
         email: cleanEmail,
         displayName: cleanName,
-        role: role,
-        organization: organization || (role === "discom" ? "DISCOM Utility" : role === "policymaker" ? "Energy Authority" : "Residential Consumer"),
+        role,
+        organization: org,
         createdAt: new Date().toISOString(),
         lastLogin: new Date().toISOString(),
       },
     };
 
     registeredAccounts.push(newAccount);
-    localStorage.setItem(REGISTERED_ACCOUNTS_KEY, JSON.stringify(registeredAccounts));
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(newAccount));
+    localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(registeredAccounts));
+    localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(newAccount));
 
     setUser(newAccount.user as AuthUser);
     setUserProfile(newAccount.profile);
     setRole(role);
-
     return newAccount.user;
   };
 
-  // Login with Google
+  // ---------------------------------------------------------------------------
+  // GOOGLE LOGIN
+  // ---------------------------------------------------------------------------
   const loginWithGoogle = async () => {
     if (!auth || !googleProvider || !isFirebaseConfigured) {
       throw new Error("Google sign-in is not configured. Please use email and password.");
@@ -266,10 +304,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     throw new Error("Direct demo login has been disabled. Mandatory authentication is required.");
   };
 
-  // Logout
+  // ---------------------------------------------------------------------------
+  // LOGOUT
+  // ---------------------------------------------------------------------------
   const logout = async () => {
     localStorage.removeItem("igg_demo_user");
-    localStorage.removeItem(CURRENT_USER_KEY);
+    localStorage.removeItem(LOCAL_SESSION_KEY);
     if (auth) {
       try {
         await signOut(auth);
@@ -281,16 +321,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUserProfile(null);
   };
 
-  // Reset password
+  // ---------------------------------------------------------------------------
+  // RESET PASSWORD
+  // ---------------------------------------------------------------------------
   const resetPassword = async (email: string) => {
     const cleanEmail = email.trim().toLowerCase();
     if (auth && isFirebaseConfigured) {
       await sendPasswordResetEmail(auth, cleanEmail);
       return;
     }
-    // Simulate reset check for registered account
-    const registeredJson = localStorage.getItem(REGISTERED_ACCOUNTS_KEY);
-    const registeredAccounts: StoredAccount[] = registeredJson ? JSON.parse(registeredJson) : [];
+    // Local fallback: just check if the account exists
+    const registeredJson = localStorage.getItem(LOCAL_ACCOUNTS_KEY);
+    const registeredAccounts: LocalStoredAccount[] = registeredJson
+      ? JSON.parse(registeredJson)
+      : [];
     const account = registeredAccounts.find((a) => a.email.toLowerCase() === cleanEmail);
     if (!account) {
       throw new Error("No account found with this email address.");
