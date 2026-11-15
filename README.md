@@ -5,7 +5,9 @@
 ![Next.js](https://img.shields.io/badge/Next.js-14-black?logo=next.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)
 ![TailwindCSS](https://img.shields.io/badge/TailwindCSS-3.x-38B2AC?logo=tailwindcss&logoColor=white)
+![Firebase](https://img.shields.io/badge/Firebase-Authentication-FFCA28?logo=firebase&logoColor=black)
 ![Tests](https://img.shields.io/badge/tests-passing-brightgreen)
+![Render](https://img.shields.io/badge/Deploy-Render-46E3B7?logo=render&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
 > Built for **CodeSpark 2026** — Domain 4: Renewable and Sustainable Energy, Problem Statement 1
@@ -24,6 +26,7 @@
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
 - [Getting Started](#getting-started)
+- [Deployment](#deployment)
 - [API Reference](#api-reference)
 - [Acceptance Checklist](#acceptance-checklist)
 
@@ -54,6 +57,9 @@ The money and the infrastructure are moving. The decision-support layer on top o
 ---
 
 ## Modules
+
+### 🔐 Authentication & Role Management
+Firebase Authentication backs sign-in across all three roles (Citizen, DISCOM/Industry, Policymaker), with the `RoleSwitcher` component gating which dashboard a signed-in user lands on.
 
 ### ⚡ Energy Mix Dashboard
 Interactive donut chart breaking down India's electricity generation by source (coal, solar, wind, hydro, nuclear), with a dedicated **"The Gap"** callout highlighting coal's ~75% share against renewables' ~12% — plus four statutory summary cards and a 10-year installed-capacity trajectory (FY2015–FY2025). Figures are sourced from `data/energyData.ts` and should be refreshed each cycle against the latest CEA General Review.
@@ -164,8 +170,9 @@ const avoidedCO2Tonnes = generationMWh * gridEmissionFactor;
 - **Styling:** Tailwind CSS
 - **Charts:** Recharts
 - **Data layer:** Typed local dataset (`data/energyData.ts`) + lightweight JSON persistence for API routes
+- **Authentication:** Firebase Authentication (role-based login for Citizen / DISCOM / Policymaker)
 - **Testing:** Jest / Vitest (see `tests/`)
-- **Deployment:** Vercel
+- **Deployment:** Vercel · Render
 
 ---
 
@@ -188,6 +195,7 @@ india-green-grid/
 │       └── telemetry/live/route.ts   # GET  — live weather / AQI / solar-wind telemetry
 ├── components/
 │   ├── RoleSwitcher.tsx
+│   ├── AuthProvider.tsx              # Firebase auth context + route protection
 │   ├── SourceTooltip.tsx
 │   ├── EnergyMixDonut.tsx
 │   ├── ComplianceGauge.tsx
@@ -196,6 +204,7 @@ india-green-grid/
 │   └── energyData.ts                 # All hardcoded, cited 2026 figures
 ├── lib/
 │   ├── calculators.ts                # Solar ROI, RPO shortfall, BESS, avoided CO2
+│   ├── firebase.ts                   # Firebase app init + auth helpers
 │   └── telemetry.ts                  # Weather/AQI client + caching
 ├── scripts/
 │   └── seed-jobs.ts                  # Seeds green-job listings
@@ -223,17 +232,42 @@ cd India-green-grid
 # 2. Install dependencies
 npm install
 
-# 3. Run the test suite
+# 3. Add your Firebase config to .env.local
+# NEXT_PUBLIC_FIREBASE_API_KEY=...
+# NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=...
+# NEXT_PUBLIC_FIREBASE_PROJECT_ID=...
+# NEXT_PUBLIC_FIREBASE_APP_ID=...
+
+# 4. Run the test suite
 npm test
 
-# 4. Start the dev server
+# 5. Start the dev server
 npm run dev
 # → http://localhost:3000
 
-# 5. Build for production
+# 6. Build for production
 npm run build
 npm start
 ```
+
+---
+
+## Deployment
+
+**Vercel** (recommended for the Next.js frontend)
+
+```bash
+vercel --prod
+```
+
+Set `NEXT_PUBLIC_FIREBASE_*` and any server-side secrets as Vercel environment variables.
+
+**Render**
+
+1. Create a new **Web Service** on [Render](https://render.com), pointed at this repo.
+2. Build command: `npm install && npm run build`
+3. Start command: `npm start`
+4. Add the same Firebase environment variables under Render's **Environment** tab.
 
 ---
 
